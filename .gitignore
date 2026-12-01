@@ -1,1 +1,3 @@
 *.env
+data/
+backend/node_modules/
