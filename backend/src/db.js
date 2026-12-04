@@ -4,8 +4,8 @@ import pg from 'pg';
 
 export const pool = new pg.Pool();
 
-// Taille des vecteurs : dépend du modèle d'embedding (1024 pour bge-m3)
-const EMBED_DIM = Number(process.env.EMBED_DIM || 1024);
+// Taille des vecteurs : dépend du modèle d'embedding (768 pour granite-embedding:278m)
+const EMBED_DIM = Number(process.env.EMBED_DIM || 768);
 
 export async function initSchema() {
   await pool.query(`
