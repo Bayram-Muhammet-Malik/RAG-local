@@ -1,7 +1,0 @@
-users:
-  tom:
-    disabled: false
-    displayname: "Test"
-    password: "$argon2id$v=19$m=65536,t=3,p=4$nouy1Qk1dwiBH4dNaPo2SQ$DqUwfEkgRNFYtDn9j+bnbt+9jnoppX+T3P11qbqDdac"
-    email: test@bourg.local
-    groups: [admins]

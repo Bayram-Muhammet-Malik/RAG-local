@@ -5,23 +5,34 @@ services:
     security_opt: ["no-new-privileges:true"]
     read_only: true
     tmpfs: [/var/cache/nginx, /run, /tmp]
-    ports: ["80:80", "443:443"]
+    ports: ["80:80"]
     volumes:
       - ./nginx/conf.d:/etc/nginx/conf.d:ro
-      - ./nginx/certs:/etc/nginx/certs:ro
       - ./web:/usr/share/nginx/html:ro
       - ./data/nextcloud:/var/www/html:ro
-    depends_on: [authelia, backend, nextcloud]
+    depends_on: [backend, nextcloud, keycloak]
     networks:
       proxy:
-        aliases: [cloud.bourg.local]
+        aliases: [cloud.bourg.local, auth.bourg.local]
 
-  authelia:
-    image: authelia/authelia:4.39.28
+  keycloak:
+    image: keycloak/keycloak:26.8.2-3
     restart: unless-stopped
     security_opt: ["no-new-privileges:true"]
-    env_file: env/authelia.env
-    volumes: ["./authelia:/config"]
+    command: ["start", "--import-realm"]
+    environment:
+      KC_BOOTSTRAP_ADMIN_USERNAME: ${KEYCLOAK_ADMIN_USER}
+      KC_BOOTSTRAP_ADMIN_PASSWORD: ${KEYCLOAK_ADMIN_PASSWORD}
+      KC_DB: postgres
+      KC_DB_URL: jdbc:postgresql://postgres:5432/keycloak
+      KC_DB_USERNAME: keycloak
+      KC_DB_PASSWORD: ${KEYCLOAK_DB_PASSWORD}
+      KC_HOSTNAME: http://auth.bourg.local
+      KC_HTTP_ENABLED: "true"
+      KC_PROXY_HEADERS: xforwarded
+    configs:
+      - source: realm
+        target: /opt/keycloak/data/import/bourg-realm.json
     depends_on:
       postgres: { condition: service_healthy }
     networks: [proxy, db]
@@ -30,10 +41,19 @@ services:
     image: node:26.13.1-alpine3.24
     restart: unless-stopped
     security_opt: ["no-new-privileges:true"]
-    env_file: env/backend.env
     working_dir: /app
     command: sh -c "npm install --omit=dev --no-audit --no-fund && node src/index.js"
-    volumes: ["./backend:/app"]
+    environment:
+      PORT: 3000
+      OLLAMA_URL: http://ollama:11434
+      DATABASE_URL: postgres://ai:${AI_DB_PASSWORD}@postgres:5432/ai
+      EMBED_MODEL: ${EMBED_MODEL}
+      CHAT_MODEL: ${CHAT_MODEL}
+      MIN_SIMILARITY: ${MIN_SIMILARITY}
+      DOCS_DIR: /docs
+    volumes:
+      - ./backend:/app
+      - ./docs-mairie:/docs:ro
     depends_on:
       postgres: { condition: service_healthy }
       ollama: { condition: service_started }
@@ -43,28 +63,46 @@ services:
     image: ollama/ollama:0.40.18-rocm
     restart: unless-stopped
     security_opt: ["no-new-privileges:true"]
+    environment:
+      OLLAMA_LLM_LIBRARY: cpu
+      EMBED_MODEL: ${EMBED_MODEL}
+      CHAT_MODEL: ${CHAT_MODEL}
+    entrypoint: ["/bin/sh", "-c"]
+    command:
+      - |
+        ollama serve &
+        until ollama list >/dev/null 2>&1; do sleep 1; done
+        ollama pull $$EMBED_MODEL
+        ollama pull $$CHAT_MODEL
+        wait
     volumes: ["./data/ollama:/root/.ollama"]
     networks: [ai]
 
   postgres:
-    image: pgvector/pgvector:0.8.7-pg19-trixie
+    image: pgvector/pgvector:0.8.7-pg17-trixie
     restart: unless-stopped
     security_opt: ["no-new-privileges:true"]
-    env_file: env/postgres.env
+    environment:
+      POSTGRES_USER: postgres
+      POSTGRES_PASSWORD: ${POSTGRES_ROOT_PASSWORD}
+      NEXTCLOUD_DB_PASSWORD: ${NEXTCLOUD_DB_PASSWORD}
+      AI_DB_PASSWORD: ${AI_DB_PASSWORD}
+      KEYCLOAK_DB_PASSWORD: ${KEYCLOAK_DB_PASSWORD}
     volumes:
-      - ./data/postgres:/var/lib/postgresql
+      - ./data/postgres:/var/lib/postgresql/data
       - ./postgres/init:/docker-entrypoint-initdb.d:ro
     healthcheck:
-      test: ["CMD-SHELL", "pg_isready -U postgres"]
+      test: ["CMD-SHELL", "pg_isready -U postgres -h 127.0.0.1"]
       interval: 5s
       retries: 10
     networks: [db]
 
   redis:
-    image: redis:8.12.0-alpine3.23
+    image: redis:8.12.0-alpine
     restart: unless-stopped
     security_opt: ["no-new-privileges:true"]
-    env_file: env/redis.env
+    environment:
+      REDIS_PASSWORD: ${REDIS_PASSWORD}
     command: sh -c 'exec redis-server --requirepass "$$REDIS_PASSWORD" --save 60 1'
     volumes: ["./data/redis:/data"]
     healthcheck:
@@ -77,13 +115,80 @@ services:
     image: nextcloud:35.0.3-fpm-alpine
     restart: unless-stopped
     security_opt: ["no-new-privileges:true"]
-    env_file: env/nextcloud.env
+    environment:
+      POSTGRES_HOST: postgres
+      POSTGRES_DB: nextcloud
+      POSTGRES_USER: nextcloud
+      POSTGRES_PASSWORD: ${NEXTCLOUD_DB_PASSWORD}
+      REDIS_HOST: redis
+      REDIS_HOST_PASSWORD: ${REDIS_PASSWORD}
+      NEXTCLOUD_ADMIN_USER: ${NEXTCLOUD_ADMIN_USER}
+      NEXTCLOUD_ADMIN_PASSWORD: ${NEXTCLOUD_ADMIN_PASSWORD}
+      NEXTCLOUD_TRUSTED_DOMAINS: cloud.bourg.local cloud.bourg.local:8080
+      OVERWRITEHOST: cloud.bourg.local
+      OVERWRITEPROTOCOL: http
+      TRUSTED_PROXIES: 172.16.0.0/12
+      OIDC_CLIENT_SECRET: ${OIDC_NEXTCLOUD_SECRET}
+      AI_PASSWORD: ${NEXTCLOUD_AI_PASSWORD}
+    configs:
+      - source: nc_hook
+        target: /docker-entrypoint-hooks.d/before-starting/10-oidc.sh
+        mode: 0755
     volumes: ["./data/nextcloud:/var/www/html"]
     depends_on:
       postgres: { condition: service_healthy }
       redis: { condition: service_healthy }
     networks: [proxy, db]
 
+configs:
+  nc_hook:
+    file: ./nextcloud/oidc-hook.sh
+  realm:
+    content: |
+      {
+        "realm": "bourg",
+        "enabled": true,
+        "sslRequired": "none",
+        "registrationAllowed": false,
+        "loginWithEmailAllowed": true,
+        "accessTokenLifespan": 3600,
+        "users": [
+          {
+            "username": "${USER_NAME}",
+            "enabled": true,
+            "email": "${USER_EMAIL}",
+            "emailVerified": true,
+            "firstName": "${USER_NAME}",
+            "lastName": "Bourg",
+            "credentials": [
+              { "type": "password", "value": "${USER_PASSWORD}", "temporary": false }
+            ]
+          }
+        ],
+        "clients": [
+          {
+            "clientId": "nextcloud",
+            "enabled": true,
+            "protocol": "openid-connect",
+            "publicClient": false,
+            "secret": "${OIDC_NEXTCLOUD_SECRET}",
+            "standardFlowEnabled": true,
+            "redirectUris": ["http://cloud.bourg.local/*"],
+            "webOrigins": ["+"],
+            "attributes": { "post.logout.redirect.uris": "+" }
+          },
+          {
+            "clientId": "site",
+            "enabled": true,
+            "protocol": "openid-connect",
+            "publicClient": true,
+            "standardFlowEnabled": true,
+            "redirectUris": ["http://www.bourg.local/*"],
+            "webOrigins": ["http://www.bourg.local"],
+            "attributes": { "post.logout.redirect.uris": "+" }
+          }
+        ]
+      }
 networks:
   proxy:
   ai:
