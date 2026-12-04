@@ -50,14 +50,31 @@ services:
       EMBED_MODEL: ${EMBED_MODEL}
       CHAT_MODEL: ${CHAT_MODEL}
       MIN_SIMILARITY: ${MIN_SIMILARITY}
-      DOCS_DIR: /docs
+      # Lecture des documents dans Nextcloud, avec le compte ai-bot (lecture seule)
+      NEXTCLOUD_URL: http://cloud.bourg.local:8080
+      NEXTCLOUD_USER: ai-bot
+      NEXTCLOUD_PASSWORD: ${NEXTCLOUD_AI_PASSWORD}
+      REINDEX_MINUTES: 5
     volumes:
       - ./backend:/app
-      - ./docs-mairie:/docs:ro
     depends_on:
       postgres: { condition: service_healthy }
       ollama: { condition: service_started }
     networks: [proxy, ai, db]
+
+  # Dépose une fois les documents de la mairie dans Nextcloud (en tant qu'agent1), puis s'arrête
+  seed:
+    image: node:26.13.1-alpine3.24
+    restart: "no"
+    environment:
+      NEXTCLOUD_URL: http://cloud.bourg.local:8080
+      AGENT_PASSWORD: ${AGENT_PASSWORD}
+    command: ["node", "/seed.mjs"]
+    volumes:
+      - ./nextcloud/seed.mjs:/seed.mjs:ro
+      - ./docs-mairie:/docs:ro
+    depends_on: [nginx]
+    networks: [proxy]
 
   ollama:
     image: ollama/ollama:0.40.18-rocm
@@ -130,6 +147,7 @@ services:
       TRUSTED_PROXIES: 172.16.0.0/12
       OIDC_CLIENT_SECRET: ${OIDC_NEXTCLOUD_SECRET}
       AI_PASSWORD: ${NEXTCLOUD_AI_PASSWORD}
+      AGENT_PASSWORD: ${AGENT_PASSWORD}
     configs:
       - source: nc_hook
         target: /docker-entrypoint-hooks.d/before-starting/10-oidc.sh
